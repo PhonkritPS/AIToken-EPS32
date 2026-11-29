@@ -70,6 +70,13 @@ const LOCAL_ANTIGRAVITY_FIELDS = new Set([
   'dataSource'
 ]);
 
+// ฟิลด์โควต้า Claude Code ที่ใช้ค่าของเครื่องนี้แทน เมื่อ peer ส่ง ccStale = true มา (token ของ peer หมดอายุ)
+// แต่เครื่องนี้ดึงเองสำเร็จ (บัญชี Claude เดียวกัน โควต้าจึงเป็นค่าเดียวกัน)
+const CC_QUOTA_FIELDS = [
+  'ccWeekly', 'cc5Hr', 'ccWeeklySubtext', 'cc5HrSubtext', 'ccWeeklyReset', 'cc5HrReset',
+  'ccLastUpdated', 'ccPlanType', 'ccRateLimited', 'ccRateLimitReset', 'ccStale', 'ccError'
+];
+
 let peerMirrorData = null; // ค่าล่าสุดที่อ่านได้จาก peer สำเร็จ (null = ยังไม่เคยสำเร็จ/ปิดฟีเจอร์นี้)
 let peerReachableNow = false;
 
@@ -307,9 +314,50 @@ function fetchFromLS(port, csrfToken) {
   });
 }
 
+// Antigravity 2.36+ ไม่ส่ง --csrf_token ทาง command line แล้ว (ส่งผ่าน env ANTIGRAVITY_CSRF_TOKEN แทน)
+// แต่ agy.exe เขียนไฟล์ discovery ไว้ที่ ~/.gemini/antigravity/daemon/hub_<httpPort>.json
+// { pid, httpPort, httpsPort, lsVersion, csrfToken } ไฟล์ของ process เก่าไม่ถูกลบ -> ลองจากไฟล์ใหม่สุดก่อน
+const AG_DAEMON_DIR = path.join(os.homedir(), '.gemini', 'antigravity', 'daemon');
+
+async function getAntigravityQuotaFromDaemonFiles() {
+  let files;
+  try {
+    files = fs.readdirSync(AG_DAEMON_DIR)
+      .filter(f => /^hub_\d+\.json$/.test(f))
+      .map(f => {
+        const full = path.join(AG_DAEMON_DIR, f);
+        return { full, mtime: fs.statSync(full).mtimeMs };
+      })
+      .sort((a, b) => b.mtime - a.mtime)
+      .slice(0, 5);
+  } catch (e) {
+    return null;
+  }
+
+  for (const f of files) {
+    try {
+      const info = JSON.parse(fs.readFileSync(f.full, 'utf8'));
+      if (!info.httpPort || !info.csrfToken) continue;
+      // process ตายไปแล้ว -> ข้าม (กันยิงพอร์ตที่โปรแกรมอื่นอาจหยิบไปใช้)
+      if (info.pid) {
+        try { process.kill(info.pid, 0); } catch (e) { if (e.code === 'ESRCH') continue; }
+      }
+      const result = await fetchFromLS(info.httpPort, info.csrfToken);
+      if (result && result.response && result.response.groups) {
+        return result.response;
+      }
+    } catch (e) {}
+  }
+  return null;
+}
+
 // ค้นหา Process ของ Antigravity Language Server และ Port โดยอัตโนมัติ
-// รุ่นใหม่เปลี่ยนจาก language_server*.exe เป็น agy.exe (~/.gemini/bin) และ flag เป็น --csrf_token=<token>
+// รุ่น 2.30: agy.exe (~/.gemini/bin) ส่ง flag --csrf_token=<token> / รุ่นเก่า: language_server*.exe --csrf_token <token>
+// รุ่น 2.36+: ใช้ไฟล์ discovery แทน (getAntigravityQuotaFromDaemonFiles)
 async function getAntigravityQuotaLive() {
+  const fromDaemon = await getAntigravityQuotaFromDaemonFiles();
+  if (fromDaemon) return fromDaemon;
+
   try {
     const psCmd = `Get-CimInstance Win32_Process | Where-Object { $_.Name -like '*language_server*' -or $_.Name -like 'agy*' } | Select-Object ProcessId, CommandLine | ConvertTo-Json`;
     const out = execSync(`powershell -NoProfile -Command "${psCmd}"`, { stdio: ['pipe', 'pipe', 'ignore'] }).toString();
@@ -1164,7 +1212,14 @@ function buildDynamicResponse() {
   // แทนค่าที่คำนวณเองในเครื่องนี้ (ซึ่งจะเก่า/ค้าง เพราะเครื่องนี้ไม่ได้ยิง API เอง)
   if (peerReachableNow && peerMirrorData) {
     const localCcPlan = getClaudePlanType();
+    const localCc = {};
+    for (const k of CC_QUOTA_FIELDS) localCc[k] = result[k];
     Object.assign(result, peerMirrorData);
+    // peer ดึงโควต้า Claude Code ไม่ได้ (เช่น token หมดอายุ) แต่เครื่องนี้ดึงได้ -> ใช้ค่าของเครื่องนี้
+    if (peerMirrorData.ccStale && !localCc.ccStale && quotaStore.ccLastUpdated) {
+      Object.assign(result, localCc);
+      result.ccSource = 'self';
+    }
     if (!result.ccPlanType && localCcPlan) {
       result.ccPlanType = localCcPlan;
     }
@@ -1185,6 +1240,10 @@ async function pollLoop() {
   // ลองอ่านจากเครื่องหลักผ่าน peerBridgeUrl ก่อน (ถ้าตั้งไว้) เจอแล้วข้ามการยิง API เอง
   // ไม่เจอ (ปิดเครื่อง/VPN หลุด) หรือไม่ได้ตั้ง peerBridgeUrl ไว้ -> fallback ไปยิงเองตามปกติ
   const mirrored = await tryMirrorFromPeer();
+  if (mirrored && peerMirrorData && peerMirrorData.ccStale) {
+    // peer มีโควต้า Claude Code ค้าง -> ดึงเองเป็นสำรอง (ยังคุมรอบด้วย CLAUDE_USAGE_INTERVAL)
+    await fetchClaudeCodeUsage();
+  }
   if (!mirrored) {
     await fetchClaudeCodeUsage();
     await fetchCodexUsage();
@@ -1203,7 +1262,9 @@ async function pollLoop() {
   } catch (e) {}
   const time = new Date().toLocaleTimeString();
   const ctxStr = current.ccActiveContext && current.ccActiveContext !== '0' ? ` (Ctx ${current.ccActiveContext})` : '';
-  const mirrorTag = getPeerBridgeUrl() ? (mirrored ? ' [mirror]' : ' [fallback-self]') : '';
+  const mirrorTag = getPeerBridgeUrl()
+    ? (!mirrored ? ' [fallback-self]' : (current.ccSource === 'self' ? ' [self: peer stale]' : ' [mirror]'))
+    : '';
   const staleTag = current.ccStale ? ` [stale since ${current.ccLastUpdated}]` : '';
   const ccInfo = `CC ${current.cc5Hr}%/${current.ccWeekly}%${mirrorTag}${staleTag} | Tok ${current.ccWindowTokens} (Day ${current.ccTodayTokens})${ctxStr}`;
   const codexInfo = current.codexConnected

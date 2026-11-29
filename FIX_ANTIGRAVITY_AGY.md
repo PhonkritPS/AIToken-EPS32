@@ -178,3 +178,145 @@ Antigravity รุ่นใหม่มีโควต้ากลุ่มท�
 2. รีสตาร์ท bridge ตามขั้นตอนในส่วนแรกของไฟล์นี้
 3. Upload `AIToken.ino` ลงบอร์ด ESP32 ใหม่ ต้องอัปโหลดเฟิร์มแวร์ใหม่ด้วยถึงจะเห็นแถว Argon
 4. ตรวจ: `/api/quota` ต้องมี `argonWeekly` (เช่น `97`) และจอต้องแสดงแถว `Argon`
+
+---
+
+# Antigravity 2.36: token ย้ายไปไฟล์ daemon + สำรองโควต้า Claude Code เมื่อ peer ค้าง
+
+วันที่แก้: 2026-11-29 · ไฟล์ที่แก้: `bridge_server.js`
+
+## ปัญหา A: Antigravity อ่านค่าไม่ได้อีก (`ideRunning: false`)
+
+### สาเหตุ
+
+Antigravity 2.36 (`lsVersion: "2.36.0"`) **เลิกส่ง `--csrf_token` ทาง command line** ของ `agy.exe` แล้ว
+ตอนนี้ส่งผ่าน environment variable `ANTIGRAVITY_CSRF_TOKEN` แทน ซึ่ง process อื่นอ่านไม่ได้
+command line ปัจจุบันจึงเหลือแค่:
+
+```
+C:\Users\<user>\.gemini\bin\agy.exe --hub --hub-port=55208 --app_data_dir=antigravity --add-dir=...
+```
+
+ถ้าเรียก API โดยไม่ส่ง token จะได้ `401 {"code":"unauthenticated","message":"unauthenticated: missing CSRF token"}`
+
+แต่ `agy.exe` เขียนไฟล์ discovery ไว้ให้ ที่ `%USERPROFILE%\.gemini\antigravity\daemon\hub_<httpPort>.json`:
+
+```json
+{
+  "pid": 11144,
+  "httpsPort": 55211,
+  "httpPort": 55208,
+  "lsVersion": "2.36.0",
+  "csrfToken": "b84b121c-...."
+}
+```
+
+ไฟล์ของ process ที่ปิดไปแล้ว**ไม่ถูกลบ** ในโฟลเดอร์จึงมีไฟล์เก่าค้างอยู่หลายไฟล์
+
+### การแก้ไข
+
+เพิ่มฟังก์ชัน `getAntigravityQuotaFromDaemonFiles()` และให้ `getAntigravityQuotaLive()` เรียกฟังก์ชันนี้ก่อน:
+
+```js
+const AG_DAEMON_DIR = path.join(os.homedir(), '.gemini', 'antigravity', 'daemon');
+
+async function getAntigravityQuotaFromDaemonFiles() {
+  let files;
+  try {
+    files = fs.readdirSync(AG_DAEMON_DIR)
+      .filter(f => /^hub_\d+\.json$/.test(f))
+      .map(f => {
+        const full = path.join(AG_DAEMON_DIR, f);
+        return { full, mtime: fs.statSync(full).mtimeMs };
+      })
+      .sort((a, b) => b.mtime - a.mtime)
+      .slice(0, 5);
+  } catch (e) {
+    return null;
+  }
+
+  for (const f of files) {
+    try {
+      const info = JSON.parse(fs.readFileSync(f.full, 'utf8'));
+      if (!info.httpPort || !info.csrfToken) continue;
+      // process ตายไปแล้ว -> ข้าม (กันยิงพอร์ตที่โปรแกรมอื่นอาจหยิบไปใช้)
+      if (info.pid) {
+        try { process.kill(info.pid, 0); } catch (e) { if (e.code === 'ESRCH') continue; }
+      }
+      const result = await fetchFromLS(info.httpPort, info.csrfToken);
+      if (result && result.response && result.response.groups) {
+        return result.response;
+      }
+    } catch (e) {}
+  }
+  return null;
+}
+
+async function getAntigravityQuotaLive() {
+  const fromDaemon = await getAntigravityQuotaFromDaemonFiles();
+  if (fromDaemon) return fromDaemon;
+  // ...ด้านล่างเป็นโค้ดเดิม (หา process แล้วแกะ --csrf_token) ไว้รองรับรุ่นเก่า
+```
+
+- เรียงไฟล์จากใหม่สุด ลองไม่เกิน 5 ไฟล์
+- `process.kill(pid, 0)` ใช้แค่เช็กว่า process ยังอยู่ ไม่ได้ส่ง signal ไปปิดจริง
+- ใช้ `httpPort` (HTTP ธรรมดา) เหมือน `fetchFromLS()` เดิม
+
+## ปัญหา B: Claude Code ค้าง เพราะเครื่องหลัก (peer) token หมดอายุ
+
+### สาเหตุ
+
+เครื่องที่ตั้ง `peerBridgeUrl` ใน `bridge.local.json` (โหมด MIRROR) จะคัดลอกค่า `cc*` จากเครื่องหลักเสมอ
+ถึงเครื่องหลักจะส่ง `ccStale: true` / `ccError: "token expired (run claude to refresh)"` มา ก็ยังใช้ค่านั้น
+จอจึงค้างค่าเก่าจนกว่าจะมีคนเปิด Claude Code ที่เครื่องหลัก
+
+### การแก้ไข (สำรองอัตโนมัติ)
+
+ถ้าเครื่องหลักส่ง `ccStale: true` มา เครื่องนี้จะดึงโควต้าเองด้วย token ของตัวเอง ทั้งสองเครื่องใช้บัญชี Claude เดียวกัน
+ถ้าดึงสำเร็จ จะใช้ค่าของเครื่องนี้แทนเฉพาะฟิลด์โควต้า ส่วนยอด token, Codex และ Spark ยัง mirror ตามเดิม
+
+1. เพิ่มรายการฟิลด์ที่สลับได้:
+   ```js
+   const CC_QUOTA_FIELDS = [
+     'ccWeekly', 'cc5Hr', 'ccWeeklySubtext', 'cc5HrSubtext', 'ccWeeklyReset', 'cc5HrReset',
+     'ccLastUpdated', 'ccPlanType', 'ccRateLimited', 'ccRateLimitReset', 'ccStale', 'ccError'
+   ];
+   ```
+2. ใน `pollLoop()` หลัง `tryMirrorFromPeer()`:
+   ```js
+   if (mirrored && peerMirrorData && peerMirrorData.ccStale) {
+     await fetchClaudeCodeUsage(); // ยังคุมรอบด้วย CLAUDE_USAGE_INTERVAL (5 นาที)
+   }
+   ```
+3. ใน `buildDynamicResponse()` ตอนเอาค่า peer มาทับ:
+   ```js
+   const localCc = {};
+   for (const k of CC_QUOTA_FIELDS) localCc[k] = result[k];
+   Object.assign(result, peerMirrorData);
+   if (peerMirrorData.ccStale && !localCc.ccStale && quotaStore.ccLastUpdated) {
+     Object.assign(result, localCc);
+     result.ccSource = 'self';
+   }
+   ```
+4. บรรทัดสถานะใน log จะขึ้น `[self: peer stale]` แทน `[mirror]` ตอนที่ใช้ค่าสำรอง
+   และ `/api/quota` จะมี `"ccSource": "self"`
+
+หมายเหตุ: ทางสำรองนี้ทำงานได้ก็ต่อเมื่อ token ของเครื่องนี้ยังไม่หมดอายุ ถ้าหมดทั้งสองเครื่อง
+ต้องเปิด Claude Code (CLI / VS Code / Antigravity extension) บนเครื่องไหนก็ได้ เพื่อ refresh token
+
+## นำไปใช้
+
+1. `git pull`
+2. รีสตาร์ท bridge ตามขั้นตอนในส่วนแรกของไฟล์นี้ (ไม่ต้อง upload เฟิร์มแวร์)
+3. ตรวจ:
+   - `dir %USERPROFILE%\.gemini\antigravity\daemon` ต้องมีไฟล์ `hub_*.json`
+   - `/api/quota` ต้องได้ `"ideRunning": true`
+   - log ต้องขึ้น `ON | Gemini xx%(xx%) ...`
+
+## ทดสอบ API ตรง ๆ (รุ่น 2.36+)
+
+```bash
+# อ่าน httpPort และ csrfToken จากไฟล์ hub_*.json ที่ใหม่สุด
+curl -s -X POST "http://127.0.0.1:<httpPort>/exa.language_server_pb.LanguageServerService/RetrieveUserQuotaSummary" \
+  -H "Content-Type: application/json" -H "x-codeium-csrf-token: <csrfToken>" -d "{}"
+```
