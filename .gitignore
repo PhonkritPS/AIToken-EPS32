@@ -23,3 +23,6 @@ bridge.local.json
 
 # ยอด token สะสมของ AI9700 (bridge เขียนเองทุกรอบ ค่าเฉพาะเครื่อง)
 ai9700_state.json
+
+# ยอด token สะสมของโมเดลบน Spark สองเครื่อง (bridge เขียนเองทุกรอบ ค่าเฉพาะเครื่อง)
+spark_state.json

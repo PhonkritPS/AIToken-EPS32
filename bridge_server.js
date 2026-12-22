@@ -113,10 +113,17 @@ async function tryMirrorFromPeer() {
   }
 }
 
-// Spark Local AI (10.104.1.23)
-const SPARK_HOST = '10.104.1.23';
-const SPARK_SSH_USER = 'admin';
+// DGX Spark สองเครื่อง (ต่อกันด้วย QSFP 192.168.100.x):
+//   Spark-01 (10.104.1.23) = head ของ vLLM Qwen3.8 ที่แบ่งรัน 2 เครื่อง (TP=2) ฟังที่ 127.0.0.1:9001
+//   Spark-02 (10.104.1.26) = worker ของ Qwen3.8 + Typhoon OCR (vLLM ฟังเฉพาะขา QSFP 192.168.100.11:8000)
+// ทั้งสอง endpoint ไม่เปิดออก LAN จึงอ่าน /metrics ผ่าน SSH บนเครื่องนั้นเอง
+const SPARK_NODES = [
+  { key: 's1', host: '10.104.1.23', user: 'admin', metricsUrl: 'http://127.0.0.1:9001/metrics' },
+  { key: 's2', host: '10.104.1.26', user: 'phonkrit', metricsUrl: 'http://192.168.100.11:8000/metrics' }
+];
 const SPARK_USAGE_INTERVAL = 10000; // ตรวจสอบทุก 10 วินาที
+// ยอด token สะสมของแต่ละโมเดล เพราะ /metrics ของ vLLM เริ่มนับ 0 ใหม่ทุกครั้งที่ restart
+const SPARK_STATE_FILE = path.join(__dirname, 'spark_state.json');
 let lastSparkPoll = 0;
 let isSparkPolling = false;
 
@@ -198,7 +205,25 @@ let quotaStore = {
   sparkC1Cpu: '',
   sparkC2Name: '',
   sparkC2Cpu: '',
+  sparkGpu: 0,
   sparkLastUpdated: null,
+  // Spark-02 (10.104.1.26) + โมเดลบนคลัสเตอร์ Spark สองเครื่อง
+  spark2Connected: false,
+  spark2Cpu: 0,
+  spark2Ram: 0,
+  spark2RamRatio: '0G/0G',
+  spark2Gpu: 0,
+  spark2Containers: [],
+  qwenNodes: 'S1+S2',
+  typhoonModel: 'typhoon-ocr',
+  typhoonStatus: 'Offline',
+  typhoonNode: 'S2',
+  typhoonTotalTokens: '0',
+  typhoonTodayTokens: '0',
+  typhoonSpeed: '',
+  sparkAllTokens: '0',
+  sparkAllTodayTokens: '0',
+  sparkClusterStatus: 'Offline',
   // AI9700 Local AI (llama-server บน 10.104.1.24)
   ai9700Connected: false,
   ai9700Model: 'Local AI',
@@ -585,10 +610,142 @@ function formatOllamaModel(raw) {
   return name;
 }
 
+// สคริปต์ที่ส่งผ่าน stdin ของ SSH ไปรันบน Spark แต่ละเครื่อง: CPU/RAM, GPU, /metrics ของ vLLM, docker stats
+function sparkRemoteScript(metricsUrl) {
+  return String.raw`
+top -bn1 | head -n 5
+echo ===FREE===
+free -m
+echo ===GPU===
+nvidia-smi --query-gpu=utilization.gpu --format=csv,noheader,nounits 2>/dev/null | head -n 1
+echo ===METRICS===
+curl -s -m 3 ${metricsUrl} | grep -E '^vllm:(num_requests_running|num_requests_waiting|prompt_tokens_total|generation_tokens_total|inter_token_latency_seconds_(sum|count))\{'
+echo ===DOCKER===
+docker stats --no-stream --format '{{.Name}}:{{.CPUPerc}}' 2>/dev/null
+echo ===END===
+`.replace(/\r/g, '');
+}
+
+function runSparkNode(node) {
+  return new Promise((resolve) => {
+    const args = [
+      '-o', 'BatchMode=yes', '-o', 'ConnectTimeout=3',
+      '-o', 'ServerAliveInterval=2', '-o', 'ServerAliveCountMax=2',
+      `${node.user}@${node.host}`, 'bash -s'
+    ];
+    try {
+      const child = execFile('ssh', args, { timeout: 12000 }, (err, stdout) => {
+        resolve(!err && stdout && stdout.includes('===END===') ? stdout : null);
+      });
+      // ไฟล์นี้เป็น CRLF: สคริปต์ตัด \r ออกแล้วใน sparkRemoteScript
+      child.stdin.end(sparkRemoteScript(node.metricsUrl));
+    } catch (e) {
+      resolve(null);
+    }
+  });
+}
+
+// แปลงผล SSH ของเครื่องหนึ่งเป็น host stats + metrics ของ vLLM (null = SSH ไม่ได้)
+function parseSparkNode(stdout) {
+  if (!stdout) return null;
+  const out = { cpu: 0, ram: 0, ramUsed: '0G', ramTotal: '0G', ramRatio: '0G/0G', gpu: 0, containers: [], vllm: null };
+
+  const mCpu = stdout.match(/(\d+\.?\d*)\s*id/);
+  out.cpu = mCpu ? Math.max(0, Math.min(100, Math.round(100 - parseFloat(mCpu[1])))) : 0;
+
+  const mMem = stdout.match(/Mem:\s+(\d+)\s+(\d+)/);
+  if (mMem) {
+    const total = parseInt(mMem[1], 10);
+    const used = parseInt(mMem[2], 10);
+    out.ram = Math.max(0, Math.min(100, Math.round((used / total) * 100)));
+    out.ramUsed = Math.round(used / 1024) + 'G';
+    out.ramTotal = formatRamTotalGb(total);
+    out.ramRatio = `${out.ramUsed}/${out.ramTotal}`;
+  }
+
+  const mGpu = sectionOf(stdout, 'GPU').match(/(\d+)/);
+  out.gpu = mGpu ? Math.max(0, Math.min(100, parseInt(mGpu[1], 10))) : 0;
+
+  for (const line of sectionOf(stdout, 'DOCKER').split(/\r?\n/)) {
+    const t = line.trim();
+    const i = t.indexOf(':');
+    if (i > 0) {
+      let cpu = t.substring(i + 1).trim();
+      if (cpu && !cpu.endsWith('%')) cpu += '%';
+      out.containers.push({ name: t.substring(0, i).trim(), cpu: cpu || '0.00%', running: true });
+    }
+  }
+
+  const metrics = sectionOf(stdout, 'METRICS');
+  const metric = (name) => {
+    const m = metrics.match(new RegExp(`^vllm:${name}\\{[^}]*\\}\\s+([\\d.eE+-]+)`, 'm'));
+    return m ? parseFloat(m[1]) : null;
+  };
+  const prompt = metric('prompt_tokens_total');
+  const gen = metric('generation_tokens_total');
+  if (prompt !== null && gen !== null) {
+    const mName = metrics.match(/model_name="([^"]+)"/);
+    out.vllm = {
+      model: mName ? mName[1] : '',
+      running: metric('num_requests_running') || 0,
+      waiting: metric('num_requests_waiting') || 0,
+      prompt,
+      gen,
+      itlSum: metric('inter_token_latency_seconds_sum') || 0,
+      itlCount: metric('inter_token_latency_seconds_count') || 0
+    };
+  }
+  return out;
+}
+
+function loadSparkState() {
+  try {
+    return JSON.parse(fs.readFileSync(SPARK_STATE_FILE, 'utf8'));
+  } catch (e) {
+    return {};
+  }
+}
+
+// สะสม token ของโมเดลหนึ่งจากตัวนับของ vLLM (ค่าลดลง = vLLM เพิ่ง restart เริ่มนับจาก 0)
+// ความเร็ว t/s = token ที่สร้างเพิ่ม / เวลาระหว่าง token ที่เพิ่ม (ไม่มีงานใหม่ก็คงค่าล่าสุด)
+function accumulateModelTokens(st, v) {
+  const s = Object.assign(
+    { prompt: 0, gen: 0, today: 0, day: '', lastPrompt: 0, lastGen: 0, lastItlSum: 0, lastItlCount: 0, speed: 0 },
+    st
+  );
+  const restarted = v.prompt < s.lastPrompt || v.gen < s.lastGen;
+  const dPrompt = restarted ? v.prompt : v.prompt - s.lastPrompt;
+  const dGen = restarted ? v.gen : v.gen - s.lastGen;
+  const day = localDateKey();
+  if (s.day !== day) {
+    s.day = day;
+    s.today = 0;
+  }
+  s.prompt += dPrompt;
+  s.gen += dGen;
+  s.today += dPrompt + dGen;
+
+  const dCount = restarted ? v.itlCount : v.itlCount - s.lastItlCount;
+  const dSum = restarted ? v.itlSum : v.itlSum - s.lastItlSum;
+  if (dCount > 0 && dSum > 0) s.speed = dCount / dSum;
+
+  s.lastPrompt = v.prompt;
+  s.lastGen = v.gen;
+  s.lastItlSum = v.itlSum;
+  s.lastItlCount = v.itlCount;
+  return s;
+}
+
+// ชื่อโมเดลบนจอ: ตัด org/ และ suffix ชนิด quant ออก (nvidia/Qwen3.8-Flash-Next-NVFP4 -> Qwen3.8-Flash-Next)
+function formatVllmModel(raw, fallback) {
+  if (!raw) return fallback;
+  return formatOllamaModel(raw).replace(/-(NVFP4|FP8|AWQ|GPTQ|BF16)$/i, '');
+}
+
 async function fetchSparkStatus() {
   const now = Date.now();
-  // Watchdog: ปลด lock อัตโนมัติหากมีคำสั่งก่อนหน้าค้างเกิน 15 วินาที
-  if (isSparkPolling && (now - lastSparkPoll > 15000)) {
+  // Watchdog: ปลด lock อัตโนมัติหากมีคำสั่งก่อนหน้าค้างเกิน 20 วินาที
+  if (isSparkPolling && (now - lastSparkPoll > 20000)) {
     isSparkPolling = false;
   }
   if (now - lastSparkPoll < SPARK_USAGE_INTERVAL) return;
@@ -596,148 +753,99 @@ async function fetchSparkStatus() {
   lastSparkPoll = now;
   isSparkPolling = true;
 
-  try {
-    // 1. ตรวจสอบ Ollama / Local AI บน Port 11434 เป็นหลัก (fallback 8188)
-    const candidatePorts = [11434, 8188];
-    let detectedModel = null;
-    let modelStatus = 'Ready';
-    let localAiOk = false;
+  // ไม่ await: SSH + docker stats ใช้ ~2-3 วิ ปล่อยให้ pollLoop ทำงานต่อ (ผลขึ้นในรอบถัดไป)
+  Promise.all(SPARK_NODES.map(runSparkNode)).then(([out1, out2]) => {
+    isSparkPolling = false;
+    const s1 = parseSparkNode(out1);
+    const s2 = parseSparkNode(out2);
+    const time = new Date().toLocaleTimeString('th-TH');
+    const state = loadSparkState();
 
-    for (const port of candidatePorts) {
-      try {
-        // ตรวจสอบโมเดลที่กำลัง active ใน VRAM/Memory (/api/ps)
-        const psRes = await fetch(`http://${SPARK_HOST}:${port}/api/ps`, { signal: AbortSignal.timeout(2000) });
-        if (psRes.ok) {
-          const psData = await psRes.json();
-          if (Array.isArray(psData.models) && psData.models.length > 0) {
-            localAiOk = true;
-            modelStatus = 'Active';
-            detectedModel = formatOllamaModel(psData.models[0].name || psData.models[0].model);
-            break;
-          }
-        }
-
-        // ตรวจสอบโมเดลที่ติดตั้งไว้ในคอนเทนเนอร์ (/api/tags)
-        const tagsRes = await fetch(`http://${SPARK_HOST}:${port}/api/tags`, { signal: AbortSignal.timeout(2000) });
-        if (tagsRes.ok) {
-          const tagsData = await tagsRes.json();
-          if (Array.isArray(tagsData.models) && tagsData.models.length > 0) {
-            localAiOk = true;
-            modelStatus = 'Ready';
-            // เลือกโมเดลที่เป็น Local จริง (ไม่ลงท้ายด้วย :cloud) เป็นลำดับแรก
-            const localM = tagsData.models.find(m => {
-              const n = m.name || m.model || '';
-              return !n.endsWith(':cloud');
-            }) || tagsData.models[0];
-            detectedModel = formatOllamaModel(localM.name || localM.model);
-            break;
-          }
-        }
-      } catch (e) {
-        // พอร์ตนี้อาจไม่ใช่ Ollama ลองพอร์ตถัดไป
-      }
+    // ---------------- Host: Spark-01 (คีย์ spark* เดิม ให้ TFT ใช้ได้ต่อ) ----------------
+    quotaStore.sparkConnected = !!s1;
+    if (s1) {
+      quotaStore.sparkCpu = s1.cpu;
+      quotaStore.sparkRam = s1.ram;
+      quotaStore.sparkRamUsed = s1.ramUsed;
+      quotaStore.sparkRamTotal = s1.ramTotal;
+      quotaStore.sparkRamRatio = s1.ramRatio;
+      quotaStore.sparkGpu = s1.gpu;
+      quotaStore.sparkContainers = s1.containers;
+      quotaStore.sparkC1Name = s1.containers[0] ? s1.containers[0].name : '';
+      quotaStore.sparkC1Cpu = s1.containers[0] ? s1.containers[0].cpu : '';
+      quotaStore.sparkC2Name = s1.containers[1] ? s1.containers[1].name : '';
+      quotaStore.sparkC2Cpu = s1.containers[1] ? s1.containers[1].cpu : '';
+    } else {
+      quotaStore.sparkContainers = [];
     }
 
-    // 2. ดึง % CPU และ RAM ผ่าน SSH (non-blocking พร้อม timeout และ keepalive ป้องกันค้าง)
-    const sshCmd = `ssh -o BatchMode=yes -o ConnectTimeout=3 -o ServerAliveInterval=2 -o ServerAliveCountMax=2 ${SPARK_SSH_USER}@${SPARK_HOST} "top -bn1 | head -n 5; echo ===FREE===; free -m; echo ===TOKENS===; python3 /home/admin/spark_tokens.py 2>/dev/null || echo 0,0,0,0; echo ===DOCKER===; docker stats --no-stream --format '{{.Name}}:{{.CPUPerc}}' 2>/dev/null || true"`;
-    exec(sshCmd, { timeout: 10000 }, (err, stdout) => {
-      isSparkPolling = false;
-      if (err) {
-        quotaStore.sparkConnected = localAiOk;
-        quotaStore.sparkStatus = localAiOk ? modelStatus : 'Offline';
-        quotaStore.sparkContainers = [];
-        if (localAiOk) quotaStore.sparkLastUpdated = new Date().toLocaleTimeString('th-TH');
-      // Save cache on spark update (success)
+    // ---------------- Host: Spark-02 ----------------
+    quotaStore.spark2Connected = !!s2;
+    if (s2) {
+      quotaStore.spark2Cpu = s2.cpu;
+      quotaStore.spark2Ram = s2.ram;
+      quotaStore.spark2RamRatio = s2.ramRatio;
+      quotaStore.spark2Gpu = s2.gpu;
+      quotaStore.spark2Containers = s2.containers;
+    } else {
+      quotaStore.spark2Containers = [];
+    }
+
+    // ---------------- โมเดล Qwen3.8 (head อยู่ Spark-01 ต้องมี Spark-02 ช่วยรันด้วย) ----------------
+    const qv = s1 && s1.vllm;
+    if (qv) {
+      state.qwen = accumulateModelTokens(state.qwen, qv);
+      quotaStore.sparkModel = formatVllmModel(qv.model, 'Qwen3.8');
+      quotaStore.sparkStatus = (qv.running + qv.waiting) > 0 ? 'Active' : 'Ready';
+    } else {
+      quotaStore.sparkStatus = 'Offline';
+    }
+    quotaStore.qwenNodes = 'S1+S2';
+
+    // ---------------- โมเดล Typhoon OCR (Spark-02) ----------------
+    const tv = s2 && s2.vllm;
+    if (tv) {
+      state.typhoon = accumulateModelTokens(state.typhoon, tv);
+      quotaStore.typhoonModel = formatVllmModel(tv.model, 'typhoon-ocr');
+      quotaStore.typhoonStatus = (tv.running + tv.waiting) > 0 ? 'Active' : 'Ready';
+    } else {
+      quotaStore.typhoonStatus = 'Offline';
+    }
+    quotaStore.typhoonNode = 'S2';
+
+    if (qv || tv) {
       try {
-        fs.writeFileSync(CACHE_FILE, JSON.stringify(quotaStore, null, 2));
+        fs.writeFileSync(SPARK_STATE_FILE, JSON.stringify(state, null, 2));
       } catch (e) {}
-      // Save cache on spark update
-      try {
-        fs.writeFileSync(CACHE_FILE, JSON.stringify(quotaStore, null, 2));
-      } catch (e) {}
-        return;
-      }
+    }
 
-      quotaStore.sparkConnected = true;
-      const mCpu = stdout.match(/(\d+\.?\d*)\s*id/);
-      quotaStore.sparkCpu = mCpu ? Math.max(0, Math.min(100, Math.round(100 - parseFloat(mCpu[1])))) : 0;
+    const q = state.qwen || {};
+    const t = state.typhoon || {};
+    const speedStr = (s) => (s && s.speed > 0 ? `${Math.round(s.speed)} t/s` : '');
+    quotaStore.sparkTotalTokens = formatTokens((q.prompt || 0) + (q.gen || 0));
+    quotaStore.sparkTodayTokens = formatTokens(q.today || 0);
+    quotaStore.sparkSpeed = speedStr(q);
+    quotaStore.typhoonTotalTokens = formatTokens((t.prompt || 0) + (t.gen || 0));
+    quotaStore.typhoonTodayTokens = formatTokens(t.today || 0);
+    quotaStore.typhoonSpeed = speedStr(t);
 
-      const mMem = stdout.match(/Mem:\s+(\d+)\s+(\d+)\s+(\d+)\s+(\d+)\s+(\d+)\s+(\d+)/);
-      if (mMem) {
-        const total = parseInt(mMem[1], 10);
-        const used = parseInt(mMem[2], 10);
-        quotaStore.sparkRam = Math.max(0, Math.min(100, Math.round((used / total) * 100)));
-        const usedGb = Math.round(used / 1024) + 'G';
-        let totalGb = Math.round(total / 1024) + 'G';
-        if (total >= 115000 && total <= 135000) totalGb = '128G';
-        else if (total >= 58000 && total <= 70000) totalGb = '64G';
-        else if (total >= 28000 && total <= 35000) totalGb = '32G';
-        quotaStore.sparkRamUsed = usedGb;
-        quotaStore.sparkRamTotal = totalGb;
-        quotaStore.sparkRamRatio = `${usedGb}/${totalGb}`;
-      }
+    // รวมทั้งคลัสเตอร์ (หัวการ์ด SPARK x2 บนจอ eInk)
+    const allPrompt = (q.prompt || 0) + (t.prompt || 0);
+    const allGen = (q.gen || 0) + (t.gen || 0);
+    quotaStore.sparkAllTokens = formatTokens(allPrompt + allGen);
+    quotaStore.sparkAllTodayTokens = formatTokens((q.today || 0) + (t.today || 0));
+    const usd = allPrompt * 3.0 / 1e6 + allGen * 15.0 / 1e6; // เทียบราคา API คลาวด์ $3/$15 ต่อ 1M แบบเดิม
+    quotaStore.sparkSavedCost = usd > 0 ? `~$${Math.round(usd)}` : '$0';
+    quotaStore.sparkSavedThb = usd > 0 ? `฿${formatTokens(Math.round(usd * 34))}` : '฿0';
 
-      // ดึงข้อมูล Tokens จาก Docker Logs
-      const mTok = stdout.match(/===TOKENS===\s*([\d\.,]+)/);
-      if (mTok) {
-        const parts = mTok[1].trim().split(',');
-        const totalTok = parseInt(parts[0], 10) || 0;
-        const todayTok = parseInt(parts[1], 10) || 0;
-        const savedUsd = parseFloat(parts[2]) || 0;
-        const savedThb = parseInt(parts[3], 10) || 0;
-        quotaStore.sparkTotalTokens = formatTokens(totalTok);
-        quotaStore.sparkTodayTokens = formatTokens(todayTok);
-        quotaStore.sparkSavedCost = savedUsd > 0 ? `~$${Math.round(savedUsd)}` : '$0';
-        quotaStore.sparkSavedThb = savedThb > 0 ? `฿${formatTokens(savedThb)}` : '฿0';
-        const speedVal = parseFloat(parts[4]) || 0;
-        quotaStore.sparkSpeed = speedVal > 0 ? `${Math.round(speedVal)} t/s` : '';
-      }
+    const statuses = [quotaStore.sparkStatus, quotaStore.typhoonStatus];
+    quotaStore.sparkClusterStatus = statuses.includes('Active') ? 'Active'
+      : statuses.includes('Ready') ? 'Ready' : 'Offline';
 
-      
-      // ดึงข้อมูล Docker Container CPU จาก docker stats
-      const mDocker = stdout.match(/===DOCKER===\s*([\s\S]*)$/);
-      if (mDocker && mDocker[1]) {
-        const lines = mDocker[1].trim().split(/\r?\n/);
-        const containers = [];
-        for (const line of lines) {
-          const trimmed = line.trim();
-          if (!trimmed || trimmed.startsWith('===')) continue;
-          const colonIdx = trimmed.indexOf(':');
-          if (colonIdx > 0) {
-            const name = trimmed.substring(0, colonIdx).trim();
-            let cpu = trimmed.substring(colonIdx + 1).trim();
-            if (cpu && !cpu.endsWith('%')) cpu += '%';
-            containers.push({
-              name,
-              cpu: cpu || '0.00%',
-              running: true
-            });
-          }
-        }
-        quotaStore.sparkContainers = containers;
-        if (containers.length > 0) {
-          quotaStore.sparkC1Name = containers[0].name;
-          quotaStore.sparkC1Cpu = containers[0].cpu;
-        } else {
-          quotaStore.sparkC1Name = '';
-          quotaStore.sparkC1Cpu = '';
-        }
-        if (containers.length > 1) {
-          quotaStore.sparkC2Name = containers[1].name;
-          quotaStore.sparkC2Cpu = containers[1].cpu;
-        } else {
-          quotaStore.sparkC2Name = '';
-          quotaStore.sparkC2Cpu = '';
-        }
-      }
-
-      quotaStore.sparkModel = detectedModel || quotaStore.sparkModel || 'Local AI';
-      quotaStore.sparkStatus = localAiOk ? modelStatus : 'Offline';
-      quotaStore.sparkLastUpdated = new Date().toLocaleTimeString('th-TH');
-    });
-  } catch (e) {
+    if (s1 || s2) quotaStore.sparkLastUpdated = time;
+  }).catch(() => {
     isSparkPolling = false;
-  }
+  });
 }
 
 // =========================================================================
@@ -1187,6 +1295,23 @@ function buildDynamicResponse() {
     sparkC2Name: quotaStore.sparkC2Name || '',
     sparkC2Cpu: quotaStore.sparkC2Cpu || '',
     sparkLastUpdated: quotaStore.sparkLastUpdated || '',
+    sparkGpu: quotaStore.sparkGpu ?? 0,
+    spark2Connected: !!quotaStore.spark2Connected,
+    spark2Cpu: quotaStore.spark2Cpu ?? 0,
+    spark2Ram: quotaStore.spark2Ram ?? 0,
+    spark2RamRatio: quotaStore.spark2RamRatio || '0G/0G',
+    spark2Gpu: quotaStore.spark2Gpu ?? 0,
+    spark2Containers: quotaStore.spark2Containers || [],
+    qwenNodes: quotaStore.qwenNodes || 'S1+S2',
+    typhoonModel: quotaStore.typhoonModel || 'typhoon-ocr',
+    typhoonStatus: quotaStore.typhoonStatus || 'Offline',
+    typhoonNode: quotaStore.typhoonNode || 'S2',
+    typhoonTotalTokens: quotaStore.typhoonTotalTokens || '0',
+    typhoonTodayTokens: quotaStore.typhoonTodayTokens || '0',
+    typhoonSpeed: quotaStore.typhoonSpeed || '',
+    sparkAllTokens: quotaStore.sparkAllTokens || '0',
+    sparkAllTodayTokens: quotaStore.sparkAllTodayTokens || '0',
+    sparkClusterStatus: quotaStore.sparkClusterStatus || 'Offline',
     ai9700Connected: quotaStore.ai9700Connected,
     ai9700Model: quotaStore.ai9700Model || 'Local AI',
     ai9700Status: quotaStore.ai9700Status || 'Offline',
@@ -1270,8 +1395,10 @@ async function pollLoop() {
   const codexInfo = current.codexConnected
     ? ` | Codex ${current.codexPrimaryPercent}%${current.codexSecondaryPercent >= 0 ? `/${current.codexSecondaryPercent}%` : ''}`
     : '';
-  const sparkInfo = current.sparkConnected
-    ? ` | Spark ${current.sparkModel}(${current.sparkStatus}) CPU ${current.sparkCpu}% RAM ${current.sparkRam}%(${current.sparkRamRatio}) Tok ${current.sparkTotalTokens}(Save ${current.sparkSavedCost})`
+  const sparkInfo = (current.sparkConnected || current.spark2Connected)
+    ? ` | Spark S1 ${current.sparkConnected ? `${current.sparkCpu}%/${current.sparkRam}%` : 'X'} S2 ${current.spark2Connected ? `${current.spark2Cpu}%/${current.spark2Ram}%` : 'X'}` +
+      ` ${current.sparkModel}(${current.sparkStatus}) ${current.sparkTodayTokens}/${current.sparkTotalTokens}` +
+      ` ${current.typhoonModel}(${current.typhoonStatus}) ${current.typhoonTodayTokens}/${current.typhoonTotalTokens}`
     : '';
   const ai9700Info = current.ai9700Connected
     ? ` | AI9700 ${current.ai9700Model}(${current.ai9700Status}) GPU ${current.ai9700Gpu}% VRAM ${current.ai9700VramRatio} Tok ${current.ai9700TodayTokens}/${current.ai9700TotalTokens}`
