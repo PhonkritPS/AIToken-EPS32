@@ -24,7 +24,7 @@ bool lastWiFiConnected = false;
 // แผง 0: ANTIGRAVITY (Gemini / Claude & GPT / Argon) (กรอบบนสุด)
 // แผง 1: CLAUDE CODE (Plan Limits Weekly / 5H)
 // แผง 2: OPENAI CODEX (Weekly Limit & Plan)
-// แผง 3: SPARK LOCAL (Host Telemetry, Docker Containers, Tokens)
+// แผง 3: SPARK x2 (DGX Spark 2 เครื่อง S1/S2 + โมเดล Qwen3.8 และ Typhoon OCR)
 // แผง 4: AI9700 (llama-server บน Radeon AI PRO R9700: Host, GPU/VRAM, Model & Slots)
 // ทุกแผงเว้นห่างกัน 2px และแผงสุดท้ายจบที่แถว 238
 // =========================================================================
@@ -37,8 +37,8 @@ const uint16_t HEADER_BG[PANELS]      = { 0x19CD, 0x6162, 0x1208, 0x1204, 0x3809
 const uint16_t PANEL_BG[PANELS]        = { TFT_BLACK, TFT_BLACK, TFT_BLACK, TFT_BLACK, TFT_BLACK }; // ตัวกรอบเนื้อหาข้อมูลสีดำสนิท คมชัดสูงสุด
 const uint16_t PANEL_BORDER[PANELS]    = { 0x4B0D, 0x6A06, 0x3CB1, 0x2D86, 0x7012 };
 const uint16_t PANEL_TAG_COLOR[PANELS] = { TFT_WHITE, TFT_WHITE, TFT_WHITE, TFT_WHITE, TFT_WHITE }; // ตัวหนังสือชื่อบริการสีขาวคมชัด
-const char* PANEL_TAG[PANELS]          = { "ANTIGRAVITY", "CLAUDE CODE", "OPENAI CODEX", "SPARK LOCAL", "AI9700" };
-const char* PANEL_HOST_IP[PANELS]      = { "", "", "", "10.104.1.23", "10.104.1.24" };
+const char* PANEL_TAG[PANELS]          = { "ANTIGRAVITY", "CLAUDE CODE", "OPENAI CODEX", "SPARK x2", "AI9700" };
+const char* PANEL_HOST_IP[PANELS]      = { "", "", "", ".1.23/.1.26", "10.104.1.24" };
 
 const int LABEL_X = 8;
 
@@ -59,6 +59,7 @@ String argonWeeklyReset = "";
 int ccWeekly = 100, cc5Hr = 100;
 String ccWeeklyReset = "", cc5HrReset = "";
 String ccPlanType = "";
+bool ccStale = false; // bridge ดึงโควต้าไม่สำเร็จ ค่า % เป็นค่าเก่า
 
 // -------------------------------------------------------------------------
 // 3. ข้อมูล OpenAI Codex (แผง 2)
@@ -69,31 +70,28 @@ int codexPrimaryPercent = -1;
 String codexPrimaryReset = "";
 
 // -------------------------------------------------------------------------
-// 4. ข้อมูล Spark Local AI (แผง 3)
+// 4. ข้อมูล SPARK x2 (แผง 3) เหมือนจอ eInk
+//    คีย์ spark* = Spark-01 + Qwen3.8, spark2* = Spark-02, typhoon* = Typhoon OCR บน Spark-02
 // -------------------------------------------------------------------------
-struct ContainerInfo {
-  String name = "";
-  String cpuStr = "0.00%";
-  int cpuVal = 0;
-  bool running = true;
+struct SparkNode {
+  bool connected = false;
+  int cpu = 0, ram = 0, gpu = 0;
+  String ramRatio = "0G/0G";
 };
 
-const int MAX_CONTAINERS = 3;
-ContainerInfo sparkContainers[MAX_CONTAINERS];
-int sparkContainerCount = 0;
+struct SparkModel {
+  String name = "";
+  String status = "Offline"; // Active / Ready / Offline
+  String nodes = "";         // เครื่องที่รันโมเดลนี้ เช่น "S1+S2"
+  String todayTokens = "0";
+  String speed = "";
+  int kvCache = 0;           // % KV cache ที่ใช้อยู่ (แถบสถานะการใช้งานของโมเดล)
+};
 
-bool sparkConnected = false;
-String sparkModel = "Local AI";
-String sparkStatus = "Ready";
-int sparkCpu = 0;
-int sparkRam = 0;
-String sparkRamUsed = "0G";
-String sparkRamRatio = "0G/0G";
-String sparkTotalTokens = "0";
-String sparkTodayTokens = "0";
-String sparkSpeed = "";
-String sparkSavedCost = "$0";
-String sparkSavedThb = "฿0";
+SparkNode sparkS1, sparkS2;
+SparkModel sparkQwen, sparkTyphoon;
+String sparkClusterStatus = "Offline";
+String sparkAllTokens = "0";
 
 // -------------------------------------------------------------------------
 // 5. ข้อมูล AI9700 Local AI (แผง 4)
@@ -238,6 +236,7 @@ void fetchAndDisplayQuota() {
       ccWeeklyReset = formatSubtext(doc["ccWeeklyReset"] | doc["ccWeeklySubtext"] | "");
       cc5HrReset = formatSubtext(doc["cc5HrReset"] | doc["cc5HrSubtext"] | "");
       ccPlanType = doc["ccPlanType"] | "";
+      ccStale = doc["ccStale"] | false;
       panelRateLimited[1] = doc["ccRateLimited"] | false;
       panelRateLimitReset[1] = doc["ccRateLimitReset"] | "";
       panelLastUpdated[1] = doc["ccLastUpdated"] | "";
@@ -251,88 +250,35 @@ void fetchAndDisplayQuota() {
       panelRateLimitReset[2] = doc["codexRateLimitReset"] | "";
       panelLastUpdated[2] = doc["codexLastUpdated"] | "";
 
-      // 4. Spark Local AI (แผง 3)
-      sparkConnected = doc["sparkConnected"] | false;
-      sparkModel = doc["sparkModel"] | "Local AI";
-      if (sparkModel.startsWith("ollama-")) {
-        sparkModel = sparkModel.substring(7);
-      }
-      sparkStatus = doc["sparkStatus"] | "Offline";
-      sparkCpu = doc["sparkCpu"] | 0;
-      sparkRam = doc["sparkRam"] | 0;
-      sparkRamUsed = doc["sparkRamUsed"] | "0G";
-      sparkRamRatio = doc["sparkRamRatio"] | "0G/0G";
-      sparkTotalTokens = doc["sparkTotalTokens"] | "0";
-      sparkTodayTokens = doc["sparkTodayTokens"] | "0";
-      sparkSpeed = doc["sparkSpeed"] | "";
-      sparkSavedCost = doc["sparkSavedCost"] | "$0";
-      sparkSavedThb = doc["sparkSavedThb"] | "฿0";
+      // 4. SPARK x2 (แผง 3)
+      sparkS1.connected = doc["sparkConnected"] | false;
+      sparkS1.cpu = doc["sparkCpu"] | 0;
+      sparkS1.ram = doc["sparkRam"] | 0;
+      sparkS1.gpu = doc["sparkGpu"] | 0;
+      sparkS1.ramRatio = doc["sparkRamRatio"] | "0G/0G";
+      sparkS2.connected = doc["spark2Connected"] | false;
+      sparkS2.cpu = doc["spark2Cpu"] | 0;
+      sparkS2.ram = doc["spark2Ram"] | 0;
+      sparkS2.gpu = doc["spark2Gpu"] | 0;
+      sparkS2.ramRatio = doc["spark2RamRatio"] | "0G/0G";
+
+      sparkQwen.name = doc["sparkModel"] | "Qwen3.8";
+      sparkQwen.status = doc["sparkStatus"] | "Offline";
+      sparkQwen.nodes = doc["qwenNodes"] | "S1+S2";
+      sparkQwen.todayTokens = doc["sparkTodayTokens"] | "0";
+      sparkQwen.speed = doc["sparkSpeed"] | "";
+      sparkQwen.kvCache = doc["sparkKvCache"] | 0;
+
+      sparkTyphoon.name = doc["typhoonModel"] | "typhoon-ocr";
+      sparkTyphoon.status = doc["typhoonStatus"] | "Offline";
+      sparkTyphoon.nodes = doc["typhoonNode"] | "S2";
+      sparkTyphoon.todayTokens = doc["typhoonTodayTokens"] | "0";
+      sparkTyphoon.speed = doc["typhoonSpeed"] | "";
+      sparkTyphoon.kvCache = doc["typhoonKvCache"] | 0;
+
+      sparkClusterStatus = doc["sparkClusterStatus"] | "Offline";
+      sparkAllTokens = doc["sparkAllTokens"] | "0";
       panelLastUpdated[3] = doc["sparkLastUpdated"] | "";
-
-      auto parseCpuInfo = [](JsonVariant v, ContainerInfo &ci) {
-        if (v.isNull()) {
-          ci.cpuStr = "0.00%";
-          ci.cpuVal = 0;
-          return;
-        }
-        if (v.is<const char*>() || v.is<String>()) {
-          String s = v.as<String>();
-          s.trim();
-          if (s.length() > 0 && !s.endsWith("%")) s += "%";
-          ci.cpuStr = s;
-          String numOnly = s;
-          numOnly.replace("%", "");
-          ci.cpuVal = constrain((int)round(numOnly.toFloat()), 0, 100);
-        } else if (v.is<float>()) {
-          float f = v.as<float>();
-          char buf[16];
-          snprintf(buf, sizeof(buf), "%.2f%%", f);
-          ci.cpuStr = String(buf);
-          ci.cpuVal = constrain((int)round(f), 0, 100);
-        } else if (v.is<int>()) {
-          int i = v.as<int>();
-          ci.cpuStr = String(i) + ".00%";
-          ci.cpuVal = constrain(i, 0, 100);
-        }
-      };
-
-      sparkContainerCount = 0;
-      if (doc["sparkContainers"].is<JsonArray>()) {
-        JsonArray arr = doc["sparkContainers"].as<JsonArray>();
-        for (JsonObject c : arr) {
-          if (sparkContainerCount >= MAX_CONTAINERS) break;
-          String cName = c["name"] | c["container"] | "";
-          if (cName.length() > 0) {
-            ContainerInfo ci;
-            ci.name = cName;
-            parseCpuInfo(c["cpu"], ci);
-            ci.running = c.containsKey("running") ? c["running"].as<bool>() : true;
-            if (!ci.running) {
-              ci.cpuStr = "OFF";
-              ci.cpuVal = 0;
-            }
-            sparkContainers[sparkContainerCount++] = ci;
-          }
-        }
-      }
-
-      if (sparkContainerCount == 0) {
-        if (doc.containsKey("sparkC1Name") || doc.containsKey("sparkC1Cpu")) {
-          ContainerInfo ci1;
-          ci1.name = doc["sparkC1Name"] | "comfyui-spark";
-          parseCpuInfo(doc["sparkC1Cpu"], ci1);
-          ci1.running = true;
-          sparkContainers[sparkContainerCount++] = ci1;
-        }
-        if (doc.containsKey("sparkC2Name") || doc.containsKey("sparkC2Cpu")) {
-          ContainerInfo ci2;
-          String defC2 = "ollama-" + sparkModel;
-          ci2.name = doc["sparkC2Name"] | defC2;
-          parseCpuInfo(doc["sparkC2Cpu"], ci2);
-          ci2.running = true;
-          sparkContainers[sparkContainerCount++] = ci2;
-        }
-      }
 
       // 5. AI9700 Local AI (แผง 4)
       ai9700Connected = doc["ai9700Connected"] | false;
@@ -480,6 +426,11 @@ void drawPanelHeader(int g) {
     tft.setTextDatum(TR_DATUM);
     tft.setTextColor(TFT_RED, bg);
     tft.drawString(msg, 310, textY);
+  } else if (g == 1 && ccStale) {
+    // bridge ดึงโควต้าไม่ได้ (เช่น token หมดอายุ) ค่าเป็นของเก่าตั้งแต่เวลาที่แสดงข้างหน้า
+    tft.setTextDatum(TR_DATUM);
+    tft.setTextColor(TFT_ORANGE, bg);
+    tft.drawString("STALE", 310, textY);
   } else if (g == 2 && panelRateLimited[2]) {
     String msg = "RATE LIMIT " + panelRateLimitReset[2];
     tft.setTextDatum(TR_DATUM);
@@ -487,9 +438,11 @@ void drawPanelHeader(int g) {
     tft.drawString(msg, 310, textY);
   } else if (g == 3 || g == 4) {
     // แผง Local AI: สถานะ -A/-R/-X + Token รวม (All:) + IP ชิดขวา
-    bool conn = (g == 3) ? sparkConnected : ai9700Connected;
-    const String &status = (g == 3) ? sparkStatus : ai9700Status;
-    const String &total = (g == 3) ? sparkTotalTokens : ai9700TotalTokens;
+    // Spark: สถานะรวมของคลัสเตอร์ / AI9700: SSH ได้แต่ llama-server ไม่ตอบก็ถือว่า -X
+    bool conn = (g == 3) ? (sparkClusterStatus != "Offline")
+                         : (ai9700Connected && ai9700Status != "Offline");
+    const String &status = (g == 3) ? sparkClusterStatus : ai9700Status;
+    const String &total = (g == 3) ? sparkAllTokens : ai9700TotalTokens;
 
     String statChar = "-R";
     uint16_t statCol = TFT_CYAN;
@@ -597,17 +550,14 @@ void drawAntigravityBody() {
 
   // Row 3: Gemini 4 Argon - มีแค่โควต้ารายสัปดาห์ (y = bodyTop + 29)
   int r3Y = bodyTop + 29;
-  tft.setTextColor(TFT_WHITE, bg);
-  tft.drawString("Argon", LABEL_X, r3Y);
   if (argonWeekly >= 0) {
+    tft.setTextColor(TFT_WHITE, bg);
+    tft.drawString("Argon", LABEL_X, r3Y);
     drawMiniBar(50, r3Y, 40, 8, argonWeekly, border, quotaColor(argonWeekly), bg);
     tft.setTextColor(TFT_WHITE, bg);
     tft.drawString(String(argonWeekly) + "%", 94, r3Y);
     tft.setTextColor(TFT_DARKGREY, bg);
     tft.drawString(argonWeeklyReset, 122, r3Y);
-  } else {
-    tft.setTextColor(TFT_DARKGREY, bg);
-    tft.drawString("-", 50, r3Y);
   }
 }
 
@@ -697,7 +647,7 @@ void drawCodexBody() {
 }
 
 // =========================================================================
-// แถว Host ที่ใช้ร่วมกันระหว่าง Spark และ AI9700:
+// แถว Host ของ AI9700:
 // "RAM: x% used/total CPU: y%" ชิดซ้าย และ "T: วันนี้ (ความเร็ว t/s)" ชิดขวา
 // =========================================================================
 void drawHostTokenRow(int rowY, int ram, const String &ramRatio, int cpu,
@@ -732,8 +682,86 @@ void drawHostTokenRow(int rowY, int ram, const String &ramRatio, int cpu,
 }
 
 // =========================================================================
-// แผง 3: SPARK LOCAL (Host Telemetry, Docker Containers, Tokens & Savings)
+// แผง 3: SPARK x2 เหมือนจอ eInk
+//   Row 1-2: เครื่อง S1 / S2  -> RAM, CPU และแถบ GPU
+//   Row 3-4: โมเดล Qwen3.8 (S1+S2) / Typhoon OCR (S2) -> token วันนี้, แถบ KV cache, ความเร็ว
+// ทุกแถวใช้คอลัมน์แถบเดียวกัน (x=196 กว้าง 40) และค่าชิดขวาที่ x=310
 // =========================================================================
+const int SPARK_BAR_X = 196;
+const int SPARK_BAR_W = 40;
+
+// แถวเครื่อง: S1 RAM: xx% used/total CPU: xx% ..... [แถบ GPU] GPU xx%
+void drawSparkNodeRow(int y, const char *tag, const SparkNode &n, uint16_t bg, uint16_t border) {
+  tft.setTextDatum(TL_DATUM);
+  tft.setTextColor(0x7FE0, bg);
+  tft.drawString(tag, LABEL_X, y);
+  int rx = 26;
+  if (!n.connected) {
+    tft.setTextColor(TFT_RED, bg);
+    tft.drawString("Offline / SSH unreachable", rx, y);
+    return;
+  }
+  auto drawField = [&](const String &text, uint16_t color) {
+    tft.setTextColor(color, bg);
+    tft.drawString(text, rx, y);
+    rx += (int)text.length() * 6;
+  };
+  drawField("RAM:", 0xAD55);
+  rx += 2;
+  drawField(String(n.ram) + "%", TFT_WHITE);
+  rx += 4;
+  drawField(n.ramRatio, 0x9CD3);
+  rx += 6;
+  drawField("CPU:", 0xAD55);
+  rx += 2;
+  drawField(String(n.cpu) + "%", TFT_WHITE);
+
+  drawMiniBar(SPARK_BAR_X, y, SPARK_BAR_W, 8, n.gpu, border, cpuColor(n.gpu), bg);
+  tft.setTextDatum(TR_DATUM);
+  tft.setTextColor(TFT_WHITE, bg);
+  tft.drawString("GPU " + String(n.gpu) + "%", 310, y);
+  tft.setTextDatum(TL_DATUM);
+}
+
+// แถวโมเดล: [S1+S2] ชื่อโมเดล ..... token วันนี้ [แถบ KV cache] ความเร็ว
+// โมเดลไม่ตอบ -> OFFLINE สีแดงชิดขวา ไม่วาดแถบ
+void drawSparkModelRow(int y, const SparkModel &m, uint16_t bg, uint16_t border) {
+  const int nameX = 44; // คอลัมน์ชื่อโมเดลตรงกันทุกแถว ("S1+S2" กว้าง 30px)
+  tft.setTextDatum(TL_DATUM);
+  tft.setTextColor(0x7FE0, bg);
+  tft.drawString(m.nodes, LABEL_X, y);
+
+  int nameEnd; // ชื่อโมเดลห้ามเกินจุดนี้
+  tft.setTextDatum(TR_DATUM);
+  if (m.status == "Offline") {
+    tft.setTextColor(TFT_RED, bg);
+    tft.drawString("OFFLINE", 310, y);
+    nameEnd = 310 - tft.textWidth("OFFLINE");
+  } else {
+    // token วันนี้ ชิดขวาก่อนแถบ
+    String tok = m.todayTokens.length() > 0 ? m.todayTokens : "0";
+    tft.setTextColor(TFT_WHITE, bg);
+    tft.drawString(tok, SPARK_BAR_X - 6, y);
+    nameEnd = SPARK_BAR_X - 6 - tft.textWidth(tok);
+
+    drawMiniBar(SPARK_BAR_X, y, SPARK_BAR_W, 8, m.kvCache, border, cpuColor(m.kvCache), bg);
+
+    String sp = m.speed;
+    sp.trim();
+    if (sp.length() == 0) sp = "0 t/s";
+    else if (!sp.endsWith("t/s")) sp += " t/s";
+    tft.setTextColor(m.status == "Active" ? TFT_GREEN : 0x7FE0, bg);
+    tft.drawString(sp, 310, y);
+  }
+  tft.setTextDatum(TL_DATUM);
+
+  String name = m.name;
+  int maxChars = (nameEnd - 6 - nameX) / 6;
+  if ((int)name.length() > maxChars) name = name.substring(0, maxChars - 2) + "..";
+  tft.setTextColor(TFT_WHITE, bg);
+  tft.drawString(name, nameX, y);
+}
+
 void drawSparkRowFull() {
   int y0 = PANEL_Y[3] + HEADER_H[3] + 1;
   int bodyH = PANEL_H[3] - HEADER_H[3] - 2;
@@ -741,55 +769,12 @@ void drawSparkRowFull() {
   uint16_t border = PANEL_BORDER[3];
 
   tft.fillRect(2, y0, 316, bodyH, bg);
-
-  if (!sparkConnected) {
-    tft.setTextDatum(TL_DATUM);
-    tft.setTextSize(1);
-    tft.setTextColor(TFT_RED, bg);
-    tft.drawString("Status: Offline / Host Unreachable", LABEL_X, y0 + 12);
-    tft.setTextColor(TFT_DARKGREY, bg);
-    tft.drawString("Check Ollama or Local AI Server", LABEL_X, y0 + 26);
-    return;
-  }
-
-  auto formatContainerName = [](const String &rawName) -> String {
-    if (rawName.startsWith("ollama-")) {
-      return rawName.substring(7);
-    }
-    return rawName;
-  };
-
-  tft.setTextDatum(TL_DATUM);
   tft.setTextSize(1);
 
-  // -------------------------------------------------------------
-  // Row 1: Host Telemetry - RAM, CPU, Token, Speed เรียงบรรทัดเดียว (y = y0 + 3) เหมือนจอ eInk
-  // วางต่อกันตามความกว้างข้อความจริง Token + Speed ชิดขวา
-  // -------------------------------------------------------------
-  drawHostTokenRow(y0 + 3, sparkRam, sparkRamRatio, sparkCpu, sparkTodayTokens, sparkSpeed, bg);
-
-  // -------------------------------------------------------------
-  // Row 2-4: Containers สูงสุด 3 แถว ห่างกันแถวละ 11px (y = y0 + 14 / 25 / 36)
-  // -------------------------------------------------------------
-  if (sparkContainerCount == 0) {
-    tft.setTextColor(TFT_DARKGREY, bg);
-    tft.drawString("Waiting for container stats...", LABEL_X, y0 + 14);
-  }
-  const int rowY[3] = { y0 + 14, y0 + 25, y0 + 36 };
-  for (int i = 0; i < sparkContainerCount && i < 3; i++) {
-    String cn = formatContainerName(sparkContainers[i].name);
-    if (cn.length() > 24) cn = cn.substring(0, 22) + "..";
-    tft.setTextColor(TFT_WHITE, bg);
-    tft.drawString(cn, LABEL_X, rowY[i]);
-
-    if (sparkContainers[i].running) {
-      drawMiniBar(196, rowY[i], 40, 8, sparkContainers[i].cpuVal, border, cpuColor(sparkContainers[i].cpuVal), bg);
-    }
-    tft.setTextDatum(TR_DATUM);
-    tft.setTextColor(sparkContainers[i].running ? TFT_WHITE : TFT_RED, bg);
-    tft.drawString(sparkContainers[i].cpuStr, 310, rowY[i]);
-    tft.setTextDatum(TL_DATUM);
-  }
+  drawSparkNodeRow(y0 + 3, "S1", sparkS1, bg, border);
+  drawSparkNodeRow(y0 + 14, "S2", sparkS2, bg, border);
+  drawSparkModelRow(y0 + 25, sparkQwen, bg, border);
+  drawSparkModelRow(y0 + 36, sparkTyphoon, bg, border);
 }
 
 // =========================================================================
@@ -813,7 +798,7 @@ void drawAI9700Body() {
     return;
   }
 
-  // Row 1: Host RAM / CPU + Token วันนี้ (y = y0 + 3) เหมือนแผง Spark
+  // Row 1: Host RAM / CPU + Token วันนี้ (y = y0 + 3)
   drawHostTokenRow(y0 + 3, ai9700Ram, ai9700RamRatio, ai9700Cpu, ai9700TodayTokens, ai9700Speed, bg);
 
   // Row 2: GPU x% [bar]  |  VRAM x% used/total [bar] (y = y0 + 14)
@@ -833,8 +818,13 @@ void drawAI9700Body() {
   drawMiniBar(258, r2Y, 52, 8, ai9700Vram, border, cpuColor(ai9700Vram), bg);
 
   // Row 3: ชื่อโมเดล ชิดซ้าย / แถบ % slot ที่กำลังทำงาน + "Slots x/y" ชิดขวา (y = y0 + 25)
-  // แถบอยู่ตำแหน่งเดียวกับแถบ CPU ของ container ในแผง Spark
+  // แถบอยู่คอลัมน์เดียวกับแถบในแผง SPARK x2
   int r3Y = y0 + 25;
+  if (ai9700Status == "Offline") {
+    tft.setTextColor(TFT_RED, bg);
+    tft.drawString("llama-server not responding", LABEL_X, r3Y);
+    return;
+  }
   String mName = ai9700Model;
   if (mName.length() > 30) mName = mName.substring(0, 28) + "..";
   tft.setTextColor(TFT_WHITE, bg);
@@ -842,7 +832,7 @@ void drawAI9700Body() {
 
   if (ai9700SlotsTotal > 0) {
     int busyPct = (ai9700SlotsBusy * 100) / ai9700SlotsTotal;
-    drawMiniBar(196, r3Y, 40, 8, busyPct, border, cpuColor(busyPct), bg);
+    drawMiniBar(SPARK_BAR_X, r3Y, SPARK_BAR_W, 8, busyPct, border, cpuColor(busyPct), bg);
     String slots = "Slots " + String(ai9700SlotsBusy) + "/" + String(ai9700SlotsTotal);
     tft.setTextDatum(TR_DATUM);
     tft.setTextColor(ai9700SlotsBusy > 0 ? TFT_GREEN : 0xAD55, bg);
