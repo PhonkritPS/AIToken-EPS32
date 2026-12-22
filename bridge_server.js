@@ -221,6 +221,8 @@ let quotaStore = {
   typhoonTotalTokens: '0',
   typhoonTodayTokens: '0',
   typhoonSpeed: '',
+  sparkKvCache: 0,
+  typhoonKvCache: 0,
   sparkAllTokens: '0',
   sparkAllTodayTokens: '0',
   sparkClusterStatus: 'Offline',
@@ -619,7 +621,7 @@ free -m
 echo ===GPU===
 nvidia-smi --query-gpu=utilization.gpu --format=csv,noheader,nounits 2>/dev/null | head -n 1
 echo ===METRICS===
-curl -s -m 3 ${metricsUrl} | grep -E '^vllm:(num_requests_running|num_requests_waiting|prompt_tokens_total|generation_tokens_total|inter_token_latency_seconds_(sum|count))\{'
+curl -s -m 3 ${metricsUrl} | grep -E '^vllm:(num_requests_running|num_requests_waiting|kv_cache_usage_perc|prompt_tokens_total|generation_tokens_total|inter_token_latency_seconds_(sum|count))\{'
 echo ===DOCKER===
 docker stats --no-stream --format '{{.Name}}:{{.CPUPerc}}' 2>/dev/null
 echo ===END===
@@ -689,6 +691,8 @@ function parseSparkNode(stdout) {
       model: mName ? mName[1] : '',
       running: metric('num_requests_running') || 0,
       waiting: metric('num_requests_waiting') || 0,
+      // KV cache ที่คำขอที่กำลังตอบใช้อยู่ (0-1) = ความหนาแน่นการใช้งานโมเดล ใช้วาดบาร์บนจอ
+      kvCache: metric('kv_cache_usage_perc') || 0,
       prompt,
       gen,
       itlSum: metric('inter_token_latency_seconds_sum') || 0,
@@ -797,8 +801,10 @@ async function fetchSparkStatus() {
       state.qwen = accumulateModelTokens(state.qwen, qv);
       quotaStore.sparkModel = formatVllmModel(qv.model, 'Qwen3.8');
       quotaStore.sparkStatus = (qv.running + qv.waiting) > 0 ? 'Active' : 'Ready';
+      quotaStore.sparkKvCache = Math.max(0, Math.min(100, Math.round(qv.kvCache * 100)));
     } else {
       quotaStore.sparkStatus = 'Offline';
+      quotaStore.sparkKvCache = 0;
     }
     quotaStore.qwenNodes = 'S1+S2';
 
@@ -808,8 +814,10 @@ async function fetchSparkStatus() {
       state.typhoon = accumulateModelTokens(state.typhoon, tv);
       quotaStore.typhoonModel = formatVllmModel(tv.model, 'typhoon-ocr');
       quotaStore.typhoonStatus = (tv.running + tv.waiting) > 0 ? 'Active' : 'Ready';
+      quotaStore.typhoonKvCache = Math.max(0, Math.min(100, Math.round(tv.kvCache * 100)));
     } else {
       quotaStore.typhoonStatus = 'Offline';
+      quotaStore.typhoonKvCache = 0;
     }
     quotaStore.typhoonNode = 'S2';
 
@@ -1309,6 +1317,8 @@ function buildDynamicResponse() {
     typhoonTotalTokens: quotaStore.typhoonTotalTokens || '0',
     typhoonTodayTokens: quotaStore.typhoonTodayTokens || '0',
     typhoonSpeed: quotaStore.typhoonSpeed || '',
+    sparkKvCache: quotaStore.sparkKvCache ?? 0,
+    typhoonKvCache: quotaStore.typhoonKvCache ?? 0,
     sparkAllTokens: quotaStore.sparkAllTokens || '0',
     sparkAllTodayTokens: quotaStore.sparkAllTodayTokens || '0',
     sparkClusterStatus: quotaStore.sparkClusterStatus || 'Offline',
