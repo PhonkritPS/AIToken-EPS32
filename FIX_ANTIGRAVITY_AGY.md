@@ -320,3 +320,82 @@ async function getAntigravityQuotaLive() {
 curl -s -X POST "http://127.0.0.1:<httpPort>/exa.language_server_pb.LanguageServerService/RetrieveUserQuotaSummary" \
   -H "Content-Type: application/json" -H "x-codeium-csrf-token: <csrfToken>" -d "{}"
 ```
+
+---
+
+# จอ TFT: การ์ด SPARK x2, ป้าย STALE และสถานะ AI9700 (ตามจอ eInk)
+
+วันที่แก้: 2026-12-22 · commit `c416d78` · ไฟล์ที่แก้: `AIToken.ino` (ไม่ต้องแก้ bridge)
+
+ต้องใช้ bridge ตั้งแต่ commit `9ab4db7` ขึ้นไป เพราะต้องมีฟิลด์ `spark2*`, `typhoon*`, `sparkKvCache`,
+`typhoonKvCache`, `sparkClusterStatus`, `sparkAllTokens` และ `ccStale`
+
+## 1. แผง Spark เปลี่ยนเป็น "SPARK x2"
+
+ปรับให้เหมือนการ์ด SPARK x2 ของจอ eInk ที่ทำงาน ความสูงแผงยังเท่าเดิม (62px, 4 แถว ห่างกันแถวละ 11px)
+
+```
+SPARK x2  20:27:44 -R  All: 836k            .1.23/.1.26
+S1 RAM: 80% 98G/128G CPU: 1%       [GPU]      GPU 0%
+S2 RAM: 19% 23G/128G CPU: 1%       [GPU]      GPU 0%
+S1+S2 Qwen3.8-Flash-Next    825k   [KV ]      25 t/s
+S2    typhoon-ocr            10k   [KV ]      40 t/s
+```
+
+- **หัวแผง:** สถานะ `-A/-R/-X` มาจาก `sparkClusterStatus` ส่วน `All:` มาจาก `sparkAllTokens` และ IP เป็น `.1.23/.1.26`
+- **แถวเครื่อง (`drawSparkNodeRow`)**
+  - แสดง RAM, CPU และแถบ % GPU
+  - ถ้าเครื่องติดต่อไม่ได้ จะขึ้น `Offline / SSH unreachable`
+- **แถวโมเดล (`drawSparkModelRow`)**
+  - แสดงเครื่องที่รันโมเดล ชื่อโมเดล token วันนี้ แถบ % KV cache และความเร็ว
+  - ความเร็วเป็นสีเขียวเมื่อโมเดล Active
+  - ถ้าโมเดลไม่ตอบ จะขึ้น `OFFLINE` สีแดง
+  - ชื่อโมเดลยาว ๆ จะถูกตัดไม่ให้ชนตัวเลข token
+- แถบทุกแถวอยู่คอลัมน์เดียวกัน (`SPARK_BAR_X = 196`, `SPARK_BAR_W = 40`) และค่าทั้งหมดชิดขวาที่ x=310
+- **เอาออก:** แถว Docker container, ตัวแปร `sparkContainers` / `ContainerInfo` และยอดประหยัด (`sparkSavedCost`)
+
+ตัวแปรใหม่ (struct แบบเดียวกับจอ eInk):
+
+```cpp
+SparkNode sparkS1, sparkS2;          // connected, cpu, ram, gpu, ramRatio
+SparkModel sparkQwen, sparkTyphoon;  // name, status, nodes, todayTokens, speed, kvCache
+String sparkClusterStatus, sparkAllTokens;
+```
+
+| ฟิลด์ใน `/api/quota` | ใช้กับ |
+|---|---|
+| `sparkConnected/Cpu/Ram/Gpu/RamRatio` | `sparkS1` |
+| `spark2Connected/Cpu/Ram/Gpu/RamRatio` | `sparkS2` |
+| `sparkModel/Status/TodayTokens/Speed/KvCache`, `qwenNodes` | `sparkQwen` |
+| `typhoonModel/Status/TodayTokens/Speed/KvCache`, `typhoonNode` | `sparkTyphoon` |
+
+## 2. Claude Code: ป้าย STALE
+
+ถ้า bridge ส่ง `ccStale: true` มา (ดึงโควต้าไม่ได้ เช่น token หมดอายุ) หัวแผง CLAUDE CODE จะมีป้าย `STALE`
+สีส้มชิดขวา บอกว่า % ที่เห็นเป็นค่าเก่าตั้งแต่เวลาที่แสดงอยู่ข้างหน้า ถ้ากำลังติด rate limit อยู่ จะแสดงป้าย `RATE LIMIT` แทน
+
+## 3. AI9700: llama-server ไม่ตอบ
+
+ถ้า SSH เข้าเครื่องได้แต่ `ai9700Status == "Offline"`:
+
+- หัวแผงขึ้น `-X` เหมือนตอนเครื่องปิด
+- แถวที่ 3 ขึ้น `llama-server not responding` สีแดง
+
+แถบ slot ใช้คอลัมน์เดียวกับแถบในแผง SPARK x2
+
+## 4. Antigravity: ซ่อนแถว Argon เมื่อไม่มีข้อมูล
+
+ถ้า `argonWeekly < 0` จะไม่วาดแถว Argon เลย เหมือนจอ eInk (เดิมแสดง `-`)
+
+## นำไปใช้
+
+1. `git pull`
+2. Upload `AIToken.ino` ลงบอร์ด ใช้ปุ่ม **Upload** (ลูกศร →) หรือ Ctrl+U
+   - **อย่ากด Debug** (รูปแมลง) บอร์ด ESP32-D0WD ต่อผ่าน USB-Serial ไม่มี JTAG
+     จะขึ้น `OpenOCD: GDB Server Quit Unexpectedly`
+   - หรือใช้ arduino-cli ที่มากับ Arduino IDE:
+     ```
+     "%LOCALAPPDATA%\Programs\Arduino IDE\resources\app\lib\backend\resources\arduino-cli.exe" compile --fqbn esp32:esp32:esp32 -u -p COM8 .
+     ```
+     (เปลี่ยน COM8 เป็นพอร์ตของเครื่องนั้น ดูได้ด้วย `arduino-cli board list`)
+3. ตรวจ: แผงล่างที่สองต้องขึ้น `SPARK x2` และมี 4 แถว (S1, S2, Qwen, Typhoon)
