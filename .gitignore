@@ -26,3 +26,6 @@ ai9700_state.json
 
 # ยอด token สะสมของโมเดลบน Spark สองเครื่อง (bridge เขียนเองทุกรอบ ค่าเฉพาะเครื่อง)
 spark_state.json
+
+# log ของ scheduled task รีเฟรช token Claude Code
+refresh_claude_token.log
