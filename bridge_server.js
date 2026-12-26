@@ -859,7 +859,7 @@ async function fetchSparkStatus() {
 // =========================================================================
 // AI9700 Local AI: llama-server + Radeon AI PRO R9700 (10.104.1.24)
 // ส่งสคริปต์ผ่าน stdin ของ SSH รันบนเครื่องนั้นครั้งเดียวได้ครบ: CPU/RAM, GPU/VRAM,
-// /metrics (token, ความเร็ว), /slots (กำลังตอบกี่คน) และชื่อโมเดล
+// /metrics (token, ความเร็ว, งานที่กำลังประมวลผล), /props (จำนวน slots และ sleep) และชื่อโมเดล
 // llama-server ต้องเปิด --metrics ไว้ (เพิ่มใน llama-server.service แล้ว 2026-10-29)
 // =========================================================================
 const AI9700_REMOTE_SCRIPT = String.raw`
@@ -871,8 +871,8 @@ rocm-smi --showuse --showmeminfo vram 2>/dev/null
 K=$(cat ~/.llama-api-key 2>/dev/null)
 echo ===METRICS===
 curl -s -m 3 -H "Authorization: Bearer $K" localhost:8080/metrics | grep -E '^llamacpp:'
-echo ===SLOTS===
-curl -s -m 3 -H "Authorization: Bearer $K" localhost:8080/slots | python3 -c 'import sys,json; d=json.load(sys.stdin); print(sum(1 for s in d if s.get("is_processing")), len(d))' 2>/dev/null
+echo ===PROPS===
+curl -s -m 3 -H "Authorization: Bearer $K" localhost:8080/props | python3 -c 'import sys,json; d=json.load(sys.stdin); print(d.get("total_slots", 0), int(d.get("is_sleeping", False)))' 2>/dev/null
 echo ===MODEL===
 curl -s -m 3 -H "Authorization: Bearer $K" localhost:8080/v1/models | python3 -c 'import sys,json; print(json.load(sys.stdin)["data"][0]["id"])' 2>/dev/null
 echo ===END===
@@ -966,9 +966,10 @@ function fetchAi9700Status() {
       const predSec = metric('tokens_predicted_seconds_total');
       const processing = metric('requests_processing') || 0;
 
-      const slots = sectionOf(stdout, 'SLOTS').match(/(\d+)\s+(\d+)/);
-      quotaStore.ai9700SlotsBusy = slots ? parseInt(slots[1], 10) : 0;
-      quotaStore.ai9700SlotsTotal = slots ? parseInt(slots[2], 10) : 0;
+      const props = sectionOf(stdout, 'PROPS').match(/(\d+)\s+([01])/);
+      const sleeping = props ? props[2] === '1' : false;
+      quotaStore.ai9700SlotsTotal = props ? parseInt(props[1], 10) : 0;
+      quotaStore.ai9700SlotsBusy = sleeping ? 0 : Math.min(quotaStore.ai9700SlotsTotal, Math.ceil(processing));
 
       const model = sectionOf(stdout, 'MODEL').split(/\r?\n/)[0];
       if (model) quotaStore.ai9700Model = formatOllamaModel(model);
@@ -977,7 +978,7 @@ function fetchAi9700Status() {
         // SSH ได้ แต่ llama-server ไม่ตอบ (ปิดอยู่/กำลังโหลดโมเดล)
         quotaStore.ai9700Status = 'Offline';
       } else {
-        quotaStore.ai9700Status = (processing > 0 || quotaStore.ai9700SlotsBusy > 0) ? 'Active' : 'Ready';
+        quotaStore.ai9700Status = sleeping ? 'Sleeping' : (processing > 0 || quotaStore.ai9700SlotsBusy > 0) ? 'Active' : 'Ready';
 
         // สะสม token: ตัวนับของ llama-server เริ่ม 0 ใหม่เมื่อ restart -> ค่าลดลงแปลว่าเพิ่ง restart
         const st = loadAi9700State();
